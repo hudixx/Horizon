@@ -842,8 +842,14 @@ class ProfileSettingsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # 评分阈值：达到该分数的条目默认直接入选该栏目；为 None 表示不设分数门槛
     threshold: Optional[float] = Field(default=None, ge=0, le=10)
+    # 是否启用同主题 AI 去重（合并多篇报道同一事件的条目）
     topic_dedup: bool = True
+    # 每栏目最少保底入选条数：当达标条数不足时，按分数从高到低自动从候补池补齐；为 None 或 0 表示不保底
+    min_items: Optional[int] = Field(default=None, ge=0)
+    # 触发保底补齐时的最低分数底线：低于该分数的彻底无关/噪音条目不会被强行补入
+    min_score_floor: float = Field(default=0.0, ge=0, le=10)
 
 
 class ProcessingConfig(BaseModel):

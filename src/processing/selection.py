@@ -69,13 +69,35 @@ class DigestSelector:
         apply_balance: bool = True,
         log: bool = True,
     ) -> FilteringPipelineResult:
+        # 1. 初筛：按各 Profile 配置的 threshold 选出达标条目（已按分数降序排列）
         candidates = self._eligible_items(items, threshold)
+        # 记录已经进入过候选池（含后续可能被去重淘汰）的对象内存 ID，防止二次补齐时重复拉回
+        consumed_ids: set[int] = {id(item) for item in candidates}
+
+        # 2. 构建每个 Profile 的未达标候补池（仅收录有效评分且不低于 min_score_floor 的条目）
+        reserve_by_profile = self._build_reserve_pools(items, consumed_ids)
+
+        # 3. 去重前预补齐：对配置了 min_items 的栏目，先按分数从高到低补足到 min_items，再统一参与话题去重
+        pre_backfilled, pre_details = self._backfill_minimums(
+            candidates,
+            reserve_by_profile,
+            consumed_ids,
+        )
+        if pre_backfilled:
+            candidates = sorted(
+                [*candidates, *pre_backfilled],
+                key=filtering.score_of,
+                reverse=True,
+            )
+
         threshold_count = len(candidates)
         if log:
             self.console.print(
                 f"{self.icons['filter']} Selected {threshold_count} items with profile filters\n"
             )
+            self._log_backfill(pre_details, stage="initial")
 
+        # 4. 同主题去重：按 Profile 合并报道同一事件的重复条目
         if topic_dedup:
             candidates = await self._deduplicate_by_profile(candidates, log=log)
         dedup_count = len(candidates)
@@ -85,6 +107,26 @@ class DigestSelector:
                 f"→ {dedup_count} unique items\n"
             )
 
+        # 5. 去重后二次补齐：如果某栏目因去重删掉重复项导致跌破 min_items，则从未消耗候补池顺延补齐
+        if topic_dedup and reserve_by_profile:
+            post_backfilled, post_details = self._backfill_minimums(
+                candidates,
+                reserve_by_profile,
+                consumed_ids,
+            )
+            if post_backfilled:
+                candidates = sorted(
+                    [*candidates, *post_backfilled],
+                    key=filtering.score_of,
+                    reverse=True,
+                )
+                # 同步递增计数，保持 topic_dedup_removed 与 balanced_digest_removed 统计口径准确非负
+                threshold_count += len(post_backfilled)
+                dedup_count += len(post_backfilled)
+                if log:
+                    self._log_backfill(post_details, stage="post-dedup")
+
+        # 6. Twitter 回复扩展与重评（如有启用）
         if expand_discussions:
             changed = await expand_twitter_discussions(
                 candidates, self.config.sources.twitter,
@@ -94,7 +136,23 @@ class DigestSelector:
                 await self._reanalyze(changed, log=log)
                 # Scores can change both eligibility and the order in which quotas fill.
                 candidates = self._eligible_items(candidates, threshold)
+                # 重评后若跌破保底条数，再次补齐以保证各栏目数量稳定
+                if reserve_by_profile:
+                    re_backfilled, re_details = self._backfill_minimums(
+                        candidates,
+                        reserve_by_profile,
+                        consumed_ids,
+                    )
+                    if re_backfilled:
+                        candidates = sorted(
+                            [*candidates, *re_backfilled],
+                            key=filtering.score_of,
+                            reverse=True,
+                        )
+                        if log:
+                            self._log_backfill(re_details, stage="post-reanalysis")
 
+        # 7. 最终配额均衡（受 digest.max_items 与 category_groups 约束）
         balanced = (
             self.balance(candidates, presorted=True, log=log)
             if apply_balance else BalancedDigestResult(items=candidates)
@@ -105,6 +163,110 @@ class DigestSelector:
             eligible_count=len(candidates) if expand_discussions else None,
             balanced_digest=balanced,
         )
+
+    def _build_reserve_pools(
+        self,
+        items: list[ContentItem],
+        consumed_ids: set[int],
+    ) -> dict[str, list[ContentItem]]:
+        """为配置了 min_items 的栏目构建按分数降序排列的未达标候补池。"""
+        # 仅收集明确开启了 min_items > 0 的 Profile，未配置时直接返回空字典零开销
+        profile_settings = self.config.processing.profile_settings
+        tracked_profiles = {
+            profile_id: settings
+            for profile_id, settings in profile_settings.items()
+            if settings.min_items and settings.min_items > 0
+        }
+        if not tracked_profiles:
+            return {}
+
+        pools: dict[str, list[ContentItem]] = defaultdict(list)
+        for item in items:
+            # 跳过已经入选的条目，以及缺少有效分析/评分结果的条目
+            if id(item) in consumed_ids or not item.processing or not item.processing.analysis:
+                continue
+            profile_id = item.processing.classification.profile
+            settings = tracked_profiles.get(profile_id)
+            if settings is None:
+                continue
+            score = item.processing.analysis.score
+            # 只有评分有效且不低于 min_score_floor（防噪音底线）的条目才能进入候补池
+            if score is None or score < settings.min_score_floor:
+                continue
+            pools[profile_id].append(item)
+
+        # 每个栏目的候补池按评分从高到低排序，优先补入质量最高的内容
+        for pool in pools.values():
+            pool.sort(key=filtering.score_of, reverse=True)
+        return pools
+
+    def _backfill_minimums(
+        self,
+        current_items: list[ContentItem],
+        reserve_by_profile: dict[str, list[ContentItem]],
+        consumed_ids: set[int],
+    ) -> tuple[list[ContentItem], list[tuple[str, int, int, int, bool]]]:
+        """按栏目检查数量，对不足 min_items 的栏目从未消耗候补池按高分顺延补齐。
+
+        Returns:
+            added: 本轮新增补齐的条目列表
+            details: 日志明细列表，元素为 (profile_id, added_count, final_count, target_min, exhausted)
+        """
+        profile_settings = self.config.processing.profile_settings
+        # 统计当前候选列表中各栏目已有条数
+        counts: dict[str, int] = defaultdict(int)
+        for item in current_items:
+            if item.processing:
+                counts[item.processing.classification.profile] += 1
+
+        added: list[ContentItem] = []
+        details: list[tuple[str, int, int, int, bool]] = []
+        for profile_id, settings in profile_settings.items():
+            target_min = settings.min_items
+            # 未配置保底或当前条数已经达标的栏目直接跳过
+            if not target_min or counts[profile_id] >= target_min:
+                continue
+
+            needed = target_min - counts[profile_id]
+            pool = reserve_by_profile.get(profile_id, [])
+            picked_for_profile = 0
+            # 从候补池头部依次弹出最高分且尚未消耗的条目
+            while needed > 0 and pool:
+                candidate = pool.pop(0)
+                if id(candidate) in consumed_ids:
+                    continue
+                consumed_ids.add(id(candidate))
+                added.append(candidate)
+                counts[profile_id] += 1
+                picked_for_profile += 1
+                needed -= 1
+
+            # 仅在确实补入条目或候选池耗尽仍未达标时记录明细，便于用户在日志中观察各栏目供给情况
+            exhausted = counts[profile_id] < target_min
+            if picked_for_profile > 0 or exhausted:
+                details.append(
+                    (profile_id, picked_for_profile, counts[profile_id], target_min, exhausted)
+                )
+
+        return added, details
+
+    def _log_backfill(
+        self,
+        details: list[tuple[str, int, int, int, bool]],
+        *,
+        stage: str,
+    ) -> None:
+        """在终端输出清晰的保底补齐日志，方便排查某个栏目是否因信源不足未满额。"""
+        if not details:
+            return
+        for profile_id, added_count, final_count, target_min, exhausted in details:
+            suffix = " (候补池已耗尽)" if exhausted else ""
+            self.console.print(
+                f"      {self.icons['detail']} backfill[{stage}] {profile_id}: "
+                f"+{added_count} → {final_count}/{target_min}{suffix}",
+                markup=False,
+            )
+        self.console.print("")
 
     def passes_profile_filter(self, item: ContentItem, threshold: float | None = None) -> bool:
         if not item.processing or not item.processing.analysis:
